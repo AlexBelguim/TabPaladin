@@ -226,6 +226,8 @@ self.addEventListener('fetch', (event) => {
     if (req.method !== 'GET') return;
     // API calls and LLM share links always go to the network.
     if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/llm/')) return;
+    // Home's login (to it and back, signing out) is the server's: never the cached app.
+    if (url.pathname.startsWith('/_home/')) return;
     if (req.mode === 'navigate') {
         event.respondWith(navigation(event, url));
         return;

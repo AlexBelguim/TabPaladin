@@ -23,6 +23,9 @@ services:
       - PORT=${HOST_PORT:-18921}
       - DATA_DIR=/data
       - PWA_DIR=/app/pwa
+      # People sign in on Home (the home's one login, on this machine at :4800), not with a password here:
+      # homeLogin.js. Remove this line for the server's own accounts.
+      - HOME_LOGIN=1
       # First admin, created on the first start with no accounts; ignored after.
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}

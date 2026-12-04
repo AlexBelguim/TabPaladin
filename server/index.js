@@ -23,6 +23,7 @@ import { attachPrefs } from './prefs.js';
 import { loadOrCreateIdentity, attachIdentity, IDENTITY_APP, IDENTITY_FILE } from './identity.js';
 import { attachWorkflowRoutes } from './workflows.js';
 import { attachUserAdmin } from './admin.js';
+import { attachHomeLogin, HOME_LOGIN } from './homeLogin.js';
 import { migrateShares, makeSharesStore, attachShareRoutes } from './shares.js';
 import { migrateProposals, makeProposalsStore, attachProposalRoutes } from './proposals.js';
 import { attachLlmShareRoutes } from './llmShare.js';
@@ -378,11 +379,16 @@ function authFailed(req, username) {
 }
 const authOk = (req, username) => authLimiter.reset(limiterKey(req, username));
 
-function issueSession(username) {
+// homeId: the person on Home this session was made for (homeLogin.js), which is then asked whether they still
+// have TabPaladin; absent for a password sign-in.
+function issueSession(username, homeId = null) {
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date();
     const expires = new Date(now.getTime() + SESSION_DAYS * 86400000);
-    db.prepare('INSERT INTO sessions (token, username, created_at, expires_at) VALUES (?, ?, ?, ?)')
+    if (homeId) {
+        db.prepare('INSERT INTO sessions (token, username, created_at, expires_at, home_id) VALUES (?, ?, ?, ?, ?)')
+            .run(token, username, now.toISOString(), expires.toISOString(), homeId);
+    } else db.prepare('INSERT INTO sessions (token, username, created_at, expires_at) VALUES (?, ?, ?, ?)')
         .run(token, username, now.toISOString(), expires.toISOString());
     // Opportunistic cleanup — no scheduler needed for a handful of rows.
     db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(now.toISOString());
@@ -401,7 +407,9 @@ function requireAuth(req, res, next) {
     const user = identify(db, AUTH_TOKEN, presentedToken(req));
     if (!user) return res.status(401).json({ error: 'Unauthorized' });
     req.user = user;
-    next();
+    if (!homeLogin) return next();
+    // signed in through Home: still someone Home lets in? (homeLogin.js; it remembers the answer for a minute)
+    homeLogin.stillWelcome(req, presentedToken(req)).then((ok) => (ok ? next() : res.status(401).json({ error: 'Unauthorized' })), next);
 }
 
 // --- Auth endpoints ---
@@ -412,7 +420,10 @@ app.get('/api/auth/status', (req, res) => {
     res.json({
         ok: true,
         hasAccount: userCount() > 0,
-        legacyTokenEnabled: Boolean(AUTH_TOKEN)
+        legacyTokenEnabled: Boolean(AUTH_TOKEN),
+        // signing in is Home's: the app trades Home's cookie for a session (POST /api/login/home) instead of
+        // asking for a password
+        homeLogin: HOME_LOGIN
     });
 });
 
@@ -446,6 +457,7 @@ const DUMMY_HASH = await hashPassword(crypto.randomBytes(16).toString('hex'));
 
 app.post('/api/login', async (req, res) => {
     try {
+        if (HOME_LOGIN) return res.status(410).json({ error: 'Sign in on Home.' });
         const { username, password } = req.body || {};
         if (rateLimited(req, res, username)) return;
         if (!username || !password) return res.status(400).json({ error: 'Username and password are required.' });
@@ -481,6 +493,7 @@ app.post('/api/logout', requireAuth, (req, res) => {
 
 app.post('/api/auth/password', requireAuth, async (req, res) => {
     try {
+        if (HOME_LOGIN) return res.status(410).json({ error: "Your password is Home's now: change it there." });
         if (rateLimited(req, res, req.user.username)) return;
         const { currentPassword, newPassword } = req.body || {};
         if (!newPassword || String(newPassword).length < MIN_PASSWORD_LENGTH) {
@@ -521,6 +534,17 @@ app.get('/api/health', (req, res) => {
     res.json({ ok: true, version: 2, configured: userCount() > 0, app: IDENTITY_APP, serverId: SERVER_ID });
 });
 attachIdentity(app, { identity: IDENTITY, serverId: SERVER_ID });
+
+// --- Signing in with Home's login (homeLogin.js); null without HOME_LOGIN=1 ---
+const homeLogin = attachHomeLogin(app, {
+    db, issueSession, userFor, serverId: SERVER_ID,
+    hosts: (process.env.LOGIN_HOSTS || '').split(',').map(s => s.trim()).filter(Boolean)
+});
+// People are added, removed and made admin on Home then: here the list is only to look at.
+if (HOME_LOGIN) {
+    app.use('/api/users', (req, res, next) => (req.method === 'GET' ? next()
+        : res.status(410).json({ error: 'People are added and removed on Home now, under People.' })));
+}
 
 // --- Accounts and preferences ---
 // Before the static handler, so /api/users and /api/prefs win over the PWA.

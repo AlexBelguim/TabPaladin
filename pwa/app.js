@@ -68,8 +68,24 @@ const LS = {
     owner: 'tp_pwa_owner',
     serverId: 'tp_pwa_serverid',
     // Shares an earlier build queued here; moved into the outbox at start.
-    legacyShares: 'tp_pending_shares'
+    legacyShares: 'tp_pending_shares',
+    // '1': this session came from Home's login (the server said so), so a
+    // sign-out goes on to Home's, which ends it in every app.
+    home: 'tp_pwa_home'
 };
+
+// Signing in with Home's login (the server's HOME_LOGIN): there is no password here. Home's cookie, which this page
+// can't see, is traded for an ordinary session token by POST /api/login/home; without that cookie the Sign in
+// button goes to Home's login and comes back. homeLogin is what the server last said about itself.
+let homeLogin = false;
+let homeTriedAt = 0;
+function showHomeLogin(on) {
+    homeLogin = Boolean(on);
+    for (const id of ['cfg-username', 'cfg-password']) $(id)?.closest('label')?.classList.toggle('hidden', homeLogin);
+    $('auth-change-password')?.classList.toggle('hidden', homeLogin);
+    // people are added and removed on Home then
+    if (homeLogin) hide($('users-block'));
+}
 
 function currentUserId() {
     const v = localStorage.getItem(LS.userId);
@@ -455,6 +471,9 @@ async function bootstrap({ previousUsername = null, switched: switchedAtSignIn =
         setStatus(restored && restored.dirty
             ? `Restored unpushed changes from ${restored.at} — sign in as ${(owner && owner.username) || 'their account'} to push them.`
             : 'Open Settings (⚙) to configure your sync server.');
+        // How this server signs people in. With Home's login, someone already signed in on Home in this
+        // browser is signed in here without pressing anything (probeAuthStatus).
+        probeAuthStatus();
         if (arrived) showToast(SIGN_IN_TO_IMPORT);
         else if (moveIn?.unsettled().length) showToast('Sign in to finish bringing your data in from the extension.');
         shareSheet.refreshInbox();
@@ -7471,6 +7490,21 @@ async function probeAuthStatus() {
         const data = await res.json();
         const hint = $('auth-setup-hint');
         const btn = $('auth-submit');
+        showHomeLogin(data.homeLogin);
+        if (data.homeLogin) {
+            if (hint) {
+                hint.textContent = 'You sign in with your Home account.';
+                hint.classList.remove('hidden');
+            }
+            if (btn) btn.textContent = 'Sign in';
+            // already signed in on Home (in this browser): no button to press. Tried once in a while, and
+            // quietly: without Home's cookie the button stays, and pressing it goes to Home's login.
+            if (!state.config.token && Date.now() - homeTriedAt > 30000) {
+                homeTriedAt = Date.now();
+                submitAuth({ quiet: true });
+            }
+            return;
+        }
         if (!data.hasAccount) {
             if (hint) {
                 hint.textContent = NO_ACCOUNT_HINT;
@@ -7489,38 +7523,53 @@ async function probeAuthStatus() {
 // open "first visitor creates the account" form let anyone claim a new server.
 const NO_ACCOUNT_HINT = "This server has no account yet. Set ADMIN_USERNAME and ADMIN_PASSWORD in the server's .env and restart it, then sign in.";
 
-async function submitAuth() {
+// quiet: a try made without anyone pressing Sign in (Home's login): it says nothing and goes nowhere when it
+// doesn't work.
+async function submitAuth({ quiet = false } = {}) {
     const base = currentServerUrl();
     const username = ($('cfg-username')?.value || '').trim();
     const password = $('cfg-password')?.value || '';
     const err = $('auth-error');
     const setErr = (m) => {
-        if (!err) return;
+        if (!err || (quiet && m)) return;
         err.textContent = m || '';
         err.classList.toggle('hidden', !m);
     };
     setErr('');
 
     if (!base) return setErr('Enter the server address first.');
-    if (!username || !password) return setErr('Username and password are both required.');
 
     let hasAccount = true;
+    let viaHome = false;
     try {
         const s = await fetch(base + '/api/auth/status').then(r => r.json());
         hasAccount = Boolean(s.hasAccount);
+        viaHome = Boolean(s.homeLogin);
+        showHomeLogin(viaHome);
     } catch (e) {
         return setErr("Can't reach that server. Check the address, and that Tailscale is connected.");
     }
+    if (!viaHome && (!username || !password)) return setErr('Username and password are both required.');
 
     try {
-        if (!hasAccount) return setErr(NO_ACCOUNT_HINT);
-        const res = await fetch(base + '/api/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username, password })
-        });
+        if (!hasAccount && !viaHome) return setErr(NO_ACCOUNT_HINT);
+        // With Home's login the browser's own cookie says who this is (same-origin only: the app's server is
+        // the one it was opened from).
+        const res = viaHome
+            ? await fetch(base + '/api/login/home', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' })
+            : await fetch(base + '/api/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username, password })
+            });
         const data = await res.json().catch(() => ({}));
+        if (viaHome && res.status === 401 && !data.signedInAs) {
+            // not signed in on Home yet: there, and back to this page (the quiet try at start then signs in)
+            if (!quiet) window.location.assign('/_home/login?to=' + encodeURIComponent(window.location.pathname + window.location.search + window.location.hash));
+            return;
+        }
         if (!res.ok) return setErr(data.error || `Sign in failed (HTTP ${res.status}).`);
+        localStorage.setItem(LS.home, data.home ? '1' : '');
 
         // Unpushed edits are never discarded by a sign-in, nor pulled over.
         // The same account keeps them (and bootstrap skips its pull). For
@@ -7632,6 +7681,13 @@ async function signOut() {
     shareStats = null;
     sharePrefs = { value: null, updatedAt: null, dirty: [] };
     resetAccountUi();
+    // Signed in through Home: the sign-out goes on to Home's, which ends it in every app (left here, Home's
+    // cookie would sign this app straight in again). What is kept on this device is kept all the same.
+    if (localStorage.getItem(LS.home) === '1') {
+        localStorage.removeItem(LS.home);
+        window.location.assign('/_home/logout');
+        return;
+    }
     refreshAuthUi();
     const plural = (keepEdits && keepDraft) || (keepEdits && n !== 1);
     const shares = waiting ? ` ${waiting} shared link${waiting === 1 ? '' : 's'} not uploaded yet ${waiting === 1 ? 'waits' : 'wait'} on this phone for ${who}.` : '';
